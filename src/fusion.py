@@ -11,6 +11,7 @@ white noise) · within-spec MC u (budget A) · gain_j = E Σ_r |∂û/∂ log z_
   extra : 5 seeds, --part ladder (s11 models, same tests as final) | budget (second budget + faults, all models) |
           sweep (budget sweep on the draws of the table) -> runs/s11_<part>[_tju]/
   s12  : selected architecture (+ temperature dropout): all tests and fault isolation -> runs/s12_eval[_tju]/
+  s17  : removing the named sensor after isolation, --ds xjtu|tju -> runs/s17_mitig[_tju]/
 Usage: python src/fusion.py swap|full|robust|baselines|sweep|tju|final|extra|s12 [--tju] [--workers 6]   Monitor: python src/monitor.py runs/<out>
 """
 import argparse, copy, json, sys, time
@@ -31,35 +32,91 @@ LEVELS, L_DRAWS = [0.5, 1, 2, 4, 10], 10   # sweep: persistent budget × k, no w
 NOISE_V, NOISE_I = 10e-3, 0.05            # stress white noise: 10 mV, 50 mA (~1 % FS of 5 A)
 A2 = torch.tensor([3.0e-3, 10e-3, 5e-3, 2.0], dtype=torch.float64)   # second budget: BQ79616-Q1 voltage (-20 to 65 C), assumed Hall current sensor
 B_DRAWS, W_DRAWS = 100, 60                # draws for the second budget and per sweep level (extra)
+# Evaluation runs on the GPU when there is one (SPINN_DEVICE=cpu forces the CPU); training stays on the CPU.
+# Random draws are made on the CPU, so a draw is the same on either device.
+DEV = torch.device(__import__("os").environ.get("SPINN_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu"))
+torch.backends.cuda.matmul.allow_tf32 = False
+
+
+def rand(g, n=4):
+    """Uniform(-1, 1) draw of n persistent errors, on the CPU like the budgets A, A2 (predict moves th)."""
+    return 2 * torch.rand(n, generator=g, dtype=torch.float64, device="cpu") - 1
+
+
+def randn(g, n):
+    return torch.randn(n, generator=g, dtype=torch.float64, device="cpu").to(DEV)
+
+
+def pack(raw):
+    """Charge slices of all HI rows of load_raw, end to end, on DEV (for features.charge_features_batch)."""
+    P = {k: [] for k in ("t", "V", "I", "T", "T1", "full", "seg")}
+    R, lens, off = [], [], 0
+    for cell, (t, V, I, T, cyc, rows) in raw.items():
+        for r, (a, e) in rows.items():
+            for k, x in (("t", t), ("V", V), ("I", I), ("T", T)):
+                P[k].append(x[a:e])
+            P["T1"].append(T[:1].expand(e - a))               # stuck_T: first reading of the cell
+            P["full"].append(torch.arange(off + a, off + e))
+            P["seg"].append(torch.full((e - a,), len(R)))
+            R.append(r)
+        lens.append(len(V)); off += len(V)
+    P = {k: torch.cat(v) for k, v in P.items()}
+    full = P.pop("full")
+    P = {k: v.to(DEV) for k, v in P.items()}
+    return dict(P, R=torch.tensor(R, device=DEV), n=len(R), lens=lens, full=full)
+
+
+def hi_matrix(d, raw, Vp, Ip, Tp):
+    """Scaled HI matrix (all rows) with the test rows recomputed from perturbed V, I, T (elements of pack)."""
+    from features import charge_features_batch
+    X = d["X"].double().clone()
+    mu, sd = d["xstat"]
+    F, ok = charge_features_batch(raw["t"], Vp, Ip, Tp, raw["seg"], raw["n"])
+    X[raw["R"][ok], :-1] = (F[ok] - mu[:-1]) / sd[:-1]
+    return X
 
 
 def predict(m, d, raw, cache, th, g=None):
     """gum.predict + optional white noise (stress)."""
-    from features import charge_features
-    X = d["X"].double().clone()
-    mu, sd = d["xstat"]
-    for cell, (t, V, I, T, cyc, rows) in raw.items():
-        Vp, Ip, Tp = perturb(V, I, T, th)
-        if g is not None:
-            Vp = Vp + NOISE_V * torch.randn(len(V), generator=g, dtype=V.dtype)
-            Ip = Ip + NOISE_I * torch.randn(len(I), generator=g, dtype=I.dtype)
-        for r, (a, e) in rows.items():
-            f = charge_features(t[a:e], Vp[a:e], Ip[a:e], Tp[a:e])
-            if f is not None:
-                X[r, :-1] = (f - mu[:-1]) / sd[:-1]
-    Xf = X.float()
+    th = th.to(DEV)
+    Vp, Ip, Tp = perturb(raw["V"], raw["I"], raw["T"], th)
+    if g is not None:                                         # noise of the whole cell series, as drawn per cell
+        nv, ni = [], []
+        for L in raw["lens"]:
+            nv.append(torch.randn(L, generator=g, dtype=torch.float64, device="cpu"))
+            ni.append(torch.randn(L, generator=g, dtype=torch.float64, device="cpu"))
+        Vp = Vp + NOISE_V * torch.cat(nv)[raw["full"]].to(DEV)
+        Ip = Ip + NOISE_I * torch.cat(ni)[raw["full"]].to(DEV)
+    Xf = hi_matrix(d, raw, Vp, Ip, Tp).float()
     s = m.soh(Xf[d["test"]["soh_rows"]])
     zr, zmu, zsd = cache
     Vz, Iz, Tz = perturb(zr[:, 0], zr[:, 1], zr[:, 2], th)
     if zr.shape[1] == 4:                                      # relative T: offset hits T and T0 alike
         Tz = Tz - (zr[:, 3] + th[3])
     if g is not None:
-        Vz = Vz + NOISE_V * torch.randn(len(Vz), generator=g, dtype=Vz.dtype)
-        Iz = Iz + NOISE_I * torch.randn(len(Iz), generator=g, dtype=Iz.dtype)
+        Vz = Vz + NOISE_V * randn(g, len(Vz))
+        Iz = Iz + NOISE_I * randn(g, len(Iz))
     Z = torch.stack([(Vz - zmu[0]) / zsd[0], (Iz - zmu[1]) / zsd[1], (Tz - zmu[2]) / zsd[2],
                      d["Z"][d["test"]["soc_rows"], 3].double()], 1).float()
-    u = m.soc(m.soc_in(Z, m.soh(Xf[d["hi_idx"][d["test"]["soc_rows"]]])))
+    u = soc_out(m, Z, soh_at(m, Xf, d["hi_idx"][d["test"]["soc_rows"]]))
     return s, u
+
+
+def soh_at(m, X, idx):
+    """m.soh(X[idx]) for an index with many repeats (one HI row per 1e5+ SOC rows): each row once, then gathered."""
+    u, inv = torch.unique(idx, return_inverse=True)
+    return m.soh(X[u])[inv]
+
+
+def soc_out(m, Z, sh, chunk=1 << 18):
+    """SOC branch in chunks (bounded GPU memory for 1e6+ rows); mitigation weights kw are chunked alike."""
+    kw, out = m.soc.fusion.kw, []
+    for i in range(0, len(Z), chunk):
+        if kw is not None:
+            m.soc.fusion.kw = kw[i:i + chunk]
+        out.append(m.soc(m.soc_in(Z[i:i + chunk], sh[i:i + chunk])))
+    m.soc.fusion.kw = kw
+    return torch.cat(out)
 
 
 def rmse(m, d, s, u):
@@ -81,7 +138,7 @@ def token_prec(m, d, raw, cache, draws=10):
     g = torch.Generator().manual_seed(0)
     L = {"soh": [], "soc": []}
     for _ in range(draws):
-        th = (2 * torch.rand(4, generator=g, dtype=torch.float64) - 1) * A
+        th = rand(g) * A
         bs, hs = capture(m.soh); bc, hc = capture(m.soc)
         predict(m, d, raw, cache, th)
         hs.remove(); hc.remove()
@@ -118,7 +175,7 @@ def gains(m, d):
         br.fusion(z, br.token_var(x) if br.fusion.kind == "log_uaw" else None).sum().backward()
         dl_dz = torch.sigmoid(z) / (torch.nn.functional.softplus(z) + 1e-4)
         out[name] = (z.grad / dl_dz).abs().sum(2).mean(0).tolist()
-    r = D["soc_rows"][torch.randperm(len(D["soc_rows"]))[:20000]]
+    r = D["soc_rows"][torch.randperm(len(D["soc_rows"]), device="cpu")[:20000].to(DEV)]
     with torch.no_grad():
         sh = m.soh(d["X"][d["hi_idx"][r]])
     x = m.soc_in(d["Z"][r], sh)
@@ -134,14 +191,14 @@ def spread(m, d, raw, cache, tick, nu, a, g):
     """u (SOH, SOC) over nu budget draws of half-widths a, and the bootstrap 95 % interval of u_SOH over the draws."""
     S, u1, u2 = [], 0.0, 0.0                                      # SOC: running moments (large row count)
     for i in range(nu):
-        th = (2 * torch.rand(4, generator=g, dtype=torch.float64) - 1) * a
+        th = rand(g) * a
         s, u = predict(m, d, raw, cache, th); S.append(s)
         u1, u2 = u1 + u.double(), u2 + u.double() ** 2
         tick()
     S = torch.stack(S)
     var_u = ((u2 - u1 ** 2 / nu) / (nu - 1)).clamp_min(0)
     b = torch.Generator().manual_seed(3)
-    ub = [S[torch.randint(nu, (nu,), generator=b)].std(0).mean().item() for _ in range(500)]
+    ub = [S[torch.randint(nu, (nu,), generator=b, device="cpu").to(DEV)].std(0).mean().item() for _ in range(500)]
     return (S.std(0).mean().item(), var_u.sqrt().mean().item()), np.percentile(ub, [2.5, 97.5]).tolist()
 
 
@@ -159,21 +216,14 @@ def life(d):
 
 def fault_inputs(d, raw, cache, name, sg):
     """Scaled HI matrix (all rows) and SOC inputs (test rows) under one fault and sign."""
-    from features import charge_features
     fn, frac = KINDS[name], life(d)
-    mu, sd = d["xstat"]
     zr, zmu, zsd = cache
     rs = d["test"]["soc_rows"]
-    X = d["X"].double().clone()
-    for cell, (t, V, I, T, cyc, rows) in raw.items():
-        for r, (a, e) in rows.items():
-            if fn:
-                Vp, Ip, Tp = perturb(V[a:e], I[a:e], T[a:e], fn(frac[r], sg))
-            else:
-                Vp, Ip, Tp = V[a:e], I[a:e], T[:1].expand(e - a)
-            f = charge_features(t[a:e], Vp, Ip, Tp)
-            if f is not None:
-                X[r, :-1] = (f - mu[:-1]) / sd[:-1]
+    if fn:                                                    # fault level of each cycle, on each of its elements
+        Vp, Ip, Tp = perturb(raw["V"], raw["I"], raw["T"], [x[raw["seg"]] for x in fn(frac[raw["R"]], sg)])
+    else:
+        Vp, Ip, Tp = raw["V"], raw["I"], raw["T1"]
+    X = hi_matrix(d, raw, Vp, Ip, Tp)
     if fn:
         Vz, Iz, Tz = perturb(zr[:, 0], zr[:, 1], zr[:, 2], fn(frac[d["hi_idx"][rs]], sg))
     else:
@@ -196,18 +246,15 @@ def faults(m, d, raw, cache, tick):
         for sg in ((1, -1) if fn else (1,)):
             Xf, Z = fault_inputs(d, raw, cache, name, sg)
             s = m.soh(Xf[d["test"]["soh_rows"]])
-            E.append(rmse(m, d, s, m.soc(m.soc_in(Z, m.soh(Xf[d["hi_idx"][rs]])))))
+            E.append(rmse(m, d, s, soc_out(m, Z, soh_at(m, Xf, d["hi_idx"][rs]))))
             tick()
         out[name] = np.mean(E, 0).tolist()
     return out
 
 
-def isolate(m, d, raw, cache, tick):
-    """Which sensor is faulty, without a clean reference? Each fusion input token (before attention) is mapped to
-    SOH by least squares on training cells, giving one estimate per token. Under a fault, the token whose estimate
-    departs most from the median of all tokens (in units of its training error) is blamed, per test cell and sign,
-    over the second half of life. Credit = share of the faulty sensor among the indicators of that token
-    (1 for a sensor-aligned token, less for a token that mixes sensors). Mean credit per fault."""
+def detector(m, d):
+    """Sensor share of each SOH token, and dev(X, rows): per row and token, |token SOH estimate - median over tokens|
+    in units of the token's training error (one least-squares map token -> SOH per token, training cells)."""
     from data import HI
     tag = lambda n: {"v": 0, "i": 1, "t": 2}.get(n[0], 1 if n in ("cc_q", "cv_q") else 3)   # 3 = clock
     share = torch.zeros(len(m.soh.groups), 4)
@@ -225,27 +272,123 @@ def isolate(m, d, raw, cache, tick):
         z = buf[0].double()
         return torch.cat([z, torch.ones(*z.shape[:2], 1, dtype=z.dtype)], 2)
 
-    tr, rows = d["train"]["soh_rows"], d["test"]["soh_rows"]
+    tr = d["train"]["soh_rows"]
     Zt, y = tokens(d["X"], tr), d["train"]["soh_y"][tr].double()[:, None]
-    coef = [torch.linalg.lstsq(Zt[:, j], y).solution for j in range(Zt.shape[1])]
+    coef = [torch.linalg.lstsq(Zt[:, j].cpu(), y.cpu()).solution.to(DEV) for j in range(Zt.shape[1])]   # CPU: gelsy copes
+    # with rank-deficient tokens (dead units); the GPU solver (gels) assumes full rank
     est = lambda Z: torch.stack([(Z[:, j] @ coef[j]).squeeze(1) for j in range(Z.shape[1])], 1)
     sig = (est(Zt) - y).std(0)
-    late = (life(d)[rows] > 0.5).numpy()
-    cell = d["hi"].cell.values[rows.numpy()]
+
+    def dev_of(X, rows):
+        o = est(tokens(X, rows))
+        return (o - o.median(1, keepdim=True).values).abs() / sig
+    return share, dev_of
+
+
+def isolate(m, d, raw, cache, tick):
+    """Which sensor is faulty, without a clean reference? Each fusion input token (before attention) is mapped to
+    SOH by least squares on training cells, giving one estimate per token. Under a fault, the token whose estimate
+    departs most from the median of all tokens (in units of its training error) is blamed, per test cell and sign,
+    over the second half of life. Credit = share of the faulty sensor among the indicators of that token
+    (1 for a sensor-aligned token, less for a token that mixes sensors). Mean credit per fault."""
+    share, dev_of = detector(m, d)
+    rows = d["test"]["soh_rows"]
+    late = (life(d)[rows] > 0.5).cpu().numpy()
+    cell = d["hi"].cell.values[rows.cpu().numpy()]
     out = {}
     for name, fn in KINDS.items():
         if ds.TJU and FAULTY[name] == 2:                      # TJU has no temperature indicators
             continue
         hits = []
         for sg in ((1, -1) if fn else (1,)):
-            o = est(tokens(fault_inputs(d, raw, cache, name, sg)[0], rows))
-            dev = (o - o.median(1, keepdim=True).values).abs() / sig
+            dev = dev_of(fault_inputs(d, raw, cache, name, sg)[0], rows)
             for cl in np.unique(cell):
-                k = torch.from_numpy((cell == cl) & late)
+                k = torch.from_numpy((cell == cl) & late).to(DEV)
                 if k.any():
                     hits.append(float(share[int(dev[k].mean(0).argmax()), FAULTY[name]]))
             tick()
         out[name] = float(np.mean(hits))
+    return out
+
+
+MIT_TAU, MIT_C = 3.0, 3.0      # gated drop: mean deviation above 3 training-error units; soft weights: Cauchy scale 3
+
+
+def mitigate(m, d, raw, cache, tick):
+    """Removing the named sensor, acting on the isolation: second-half-of-life SOH and SOC RMSE per fault (mean over signs) and on clean
+    data (false-alarm cost) with
+      none   : model as trained;
+      drop   : per test cell, the token blamed by the detector of `isolate` gets weight 0 in both branches
+               (attention keys and log-domain mean; the product keeps its n scaling) over the second half of life;
+      gated  : drop only if the blamed token's mean deviation exceeds MIT_TAU;
+      soft   : no decision, per-cycle weight 1 / (1 + (dev / MIT_C)^2) for every token;
+      oracle : drop the truly faulty sensor (faults only);
+      gated_soh, oracle_soh : as gated and oracle, SOH branch only (the SOC branch keeps every sensor).
+    Sensor-grouped models: token j is sensor j (V, I, T, clock) in both branches; the SOC clock token (t, SOH_hat) is
+    never down-weighted. 'fired' = share of test cells where the gate dropped a token."""
+    _, dev_of = detector(m, d)
+    rows, rs = d["test"]["soh_rows"], d["test"]["soc_rows"]
+    hi_cell, lf = d["hi"].cell.values, life(d)
+    late_h, late_s = (lf[rows] > 0.5), (lf[d["hi_idx"][rs]] > 0.5)
+    cells = hi_cell[rows.cpu().numpy()]
+    n = len(m.soh.groups)
+    y, a = d["test"]["soh_y"][rows], d["test"]["anchor"][rows]
+
+    def predict_w(X, Z, W, soc=True):
+        """W: weights [N_hi, n] for every HI row (None = no mitigation); soc: also in the SOC branch."""
+        def soh(r):
+            u, inv = torch.unique(r, return_inverse=True)
+            m.soh.fusion.kw = None if W is None else W[u].float()
+            return m.soh(X[u])[inv]
+        with torch.no_grad():
+            s = soh(rows)
+            sh = soh(d["hi_idx"][rs])
+            if W is not None and soc:
+                ws = W[d["hi_idx"][rs]].float().clone()
+                ws[:, 3] = 1.0
+                m.soc.fusion.kw = ws
+            u = soc_out(m, Z, sh)
+        m.soh.fusion.kw = m.soc.fusion.kw = None
+        return [((s - y)[a & late_h] ** 2).mean().sqrt().item(),
+                ((u - d["soc_y"][rs])[late_s] ** 2).mean().sqrt().item()]
+
+    def weights(X, true=None):
+        dev = dev_of(X, rows)
+        Wd, Wg, Ws, Wo = (torch.ones(len(hi_cell), n, dtype=torch.float64) for _ in range(4))
+        Ws[rows] = 1.0 / (1.0 + (dev / MIT_C) ** 2)
+        fired = []
+        for cl in np.unique(cells):
+            k = torch.from_numpy(cells == cl).to(DEV) & late_h
+            if not k.any():
+                continue
+            md = dev[k].mean(0)
+            j = int(md.argmax())
+            Wd[rows[k], j] = 0.0
+            fired.append(float(md[j] > MIT_TAU))
+            if fired[-1]:
+                Wg[rows[k], j] = 0.0
+            if true is not None:
+                Wo[rows[k], true] = 0.0
+        W = dict(none=(None, True), drop=(Wd, True), gated=(Wg, True), gated_soh=(Wg, False), soft=(Ws, True))
+        if true is not None:
+            W.update(oracle=(Wo, True), oracle_soh=(Wo, False))
+        return W, float(np.mean(fired))
+
+    out = {}
+    X0, Z0 = d["X"], d["Z"][rs]
+    W, f = weights(X0)
+    out["clean"] = dict({k: predict_w(X0, Z0, *w) for k, w in W.items()}, fired=f)
+    tick()
+    for name, fn in KINDS.items():
+        if ds.TJU and FAULTY[name] == 2:                      # TJU has no temperature indicators
+            continue
+        E = []
+        for sg in ((1, -1) if fn else (1,)):
+            X, Z = fault_inputs(d, raw, cache, name, sg)
+            W, f = weights(X, FAULTY[name])
+            E.append(dict({k: predict_w(X, Z, *w) for k, w in W.items()}, fired=f))
+            tick()
+        out[name] = {k: np.mean([e[k] for e in E], 0).tolist() for k in E[0]}
     return out
 
 
@@ -266,7 +409,7 @@ def metrics(m, d, raw, cache, st, tick, nu=U_DRAWS):
             res["u_soh_ci"], res["u_soh_draws"] = ci, nu
         E = []
         for i in range(S_DRAWS):                                  # beyond spec (stress)
-            th = (2 * torch.rand(4, generator=g, dtype=torch.float64) - 1) * 10 * A
+            th = rand(g) * 10 * A
             E.append(rmse(m, d, *predict(m, d, raw, cache, th, g)))
             tick()
         res["stress"] = tuple(np.mean(E, 0).tolist())
@@ -284,7 +427,7 @@ def sweep(m, d, raw, cache, tick, n=L_DRAWS, same=False):
                 g = torch.Generator().manual_seed(1)
             S, U, E = [], [], []
             for _ in range(n):
-                th = (2 * torch.rand(4, generator=g, dtype=torch.float64) - 1) * k * A
+                th = rand(g) * k * A
                 s, u = predict(m, d, raw, cache, th); S.append(s); U.append(u); E.append(rmse(m, d, s, u))
                 tick()
             out[str(k)] = [torch.stack(S).std(0).mean().item(), torch.stack(U).std(0).mean().item(),
@@ -292,8 +435,43 @@ def sweep(m, d, raw, cache, tick, n=L_DRAWS, same=False):
     return out
 
 
+def to_dev(x):
+    if torch.is_tensor(x):
+        return x.to(DEV)
+    if isinstance(x, dict):
+        return {k: to_dev(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return type(x)(to_dev(v) for v in x)
+    return x
+
+
 def job(cfg):
+    """_job on DEV; out of GPU memory (other workers' jobs): free the cache and retry after a pause, then on the CPU."""
+    global DEV
+    gpu = DEV.type == "cuda"
+    if gpu:                                                       # fixed share per worker: workers never fill the GPU
+        import os
+        torch.cuda.set_per_process_memory_fraction(min(0.85, 0.85 / int(os.environ.get("WORKERS", 6))))
+    try:
+        for attempt in range(2 if gpu else 1):
+            try:
+                return _job(cfg)
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                time.sleep(60)
+        dev, DEV = DEV, torch.device("cpu")
+        try:
+            return _job(cfg)
+        finally:
+            DEV = dev
+    finally:
+        if gpu:
+            torch.cuda.empty_cache()                              # idle workers hold no GPU memory
+
+
+def _job(cfg):
     torch.set_num_threads(2)
+    torch.set_default_device("cpu")                      # a pool worker runs several jobs: load on the CPU
     torch.manual_seed(0)
     from data import load_batch
     from model import CoupledSPINN
@@ -301,17 +479,20 @@ def job(cfg):
     d = add_uncertainty(load_batch(cfg["batch"], rel_t=cfg["relt"]), cfg["batch"])
     if cfg.get("part") == "uval":                         # architecture choice: evaluate on the validation cells
         d["test"], d["cells"] = d["val"], dict(d["cells"], test=d["cells"]["val"])
-    raw = load_raw(d)
+    raw = pack(load_raw(d))
     c = np.load(ds.CACHE)
     sel = np.isin(c["cell"], d["cells"]["test"])
     zr = torch.tensor(np.stack([c["V"][sel], c["I"][sel], c["T"][sel]], 1), dtype=torch.float64)
     if cfg["relt"]:
         zr = torch.cat([zr, d["T0"][d["test"]["soc_rows"]][:, None]], 1)
-    cache = (zr, *(torch.tensor(x[:3], dtype=torch.float64) for x in d["zstat"]))
+    cache = tuple(x.to(DEV) for x in (zr, *(torch.tensor(x[:3], dtype=torch.float64) for x in d["zstat"])))
+    d = to_dev(d)
+    torch.set_default_device(DEV)                         # new tensors of the tests on DEV; models are built on the CPU
     out = Path(cfg["dir"]); st = out / "status" / f"{cfg['id']}.json"
     nu = cfg.get("u_draws", U_DRAWS)
     part = cfg.get("part")
-    total = {"budget": B_DRAWS + 7, "budgetb": B_DRAWS, "sweep": len(LEVELS) * W_DRAWS, "isolate": 7, "uval": U_DRAWS}[part] if part in ("budget", "budgetb", "sweep", "isolate", "uval") else len(cfg["ops"]) * (nu + S_DRAWS) if cfg["mode"] != "sweep" else         len(cfg["ops"]) * len(LEVELS) * cfg.get("draws", L_DRAWS) + len(cfg.get("full", [])) * (U_DRAWS + S_DRAWS)
+    total = {"budget": B_DRAWS + 7, "budgetb": B_DRAWS, "sweep": len(LEVELS) * W_DRAWS, "isolate": 7, "uval": U_DRAWS,
+             "mitig": 8}[part] if part in ("budget", "budgetb", "sweep", "isolate", "uval", "mitig") else len(cfg["ops"]) * (nu + S_DRAWS) if cfg["mode"] != "sweep" else         len(cfg["ops"]) * len(LEVELS) * cfg.get("draws", L_DRAWS) + len(cfg.get("full", [])) * (U_DRAWS + S_DRAWS)
     n = [0]; t0 = time.time()
 
     def tick():
@@ -320,21 +501,25 @@ def job(cfg):
             st.write_text(json.dumps(dict(id=cfg["id"], epoch=n[0], epochs=total, elapsed=time.time() - t0, done=False)))
 
     if cfg["mode"] == "swap":
-        base = CoupledSPINN("sensor", "log_mean", "gray")
-        base.load_state_dict(torch.load(cfg["base"]))
+        with torch.device("cpu"):
+            base = CoupledSPINN("sensor", "log_mean", "gray")
+        base.load_state_dict(torch.load(cfg["base"], map_location="cpu"))
+        base.to(DEV)
         prec = token_prec(base, d, raw, cache)
     rows = []
     for op in cfg["ops"]:
         if cfg["mode"] == "swap":
-            m = CoupledSPINN("sensor", op, "gray")
-            m.load_state_dict(base.state_dict(), strict=False)    # subnets + log_mean fusion; attn new
+            with torch.device("cpu"):
+                m = CoupledSPINN("sensor", op, "gray")
+            m.to(DEV).load_state_dict(base.state_dict(), strict=False)    # subnets + log_mean fusion; attn new
             m.soh.fusion.prec, m.soc.fusion.prec = prec["soh"], prec["soc"]
             refit(m, d)
         else:                                             # models: name -> (fusion, path)
             fus, path, *kw = cfg["models"][op]
-            m = CoupledSPINN(**(kw[0] if kw else dict(fusion=fus)))
-            m.load_state_dict(torch.load(path))
-            m.set_sigma(d)
+            with torch.device("cpu"):                     # same initial weights and CPU random state as before
+                m = CoupledSPINN(**(kw[0] if kw else dict(fusion=fus)))
+            m.load_state_dict(torch.load(path, map_location="cpu"))
+            m.to(DEV).set_sigma(d)
         m.eval()
         if part == "budget":
             with torch.no_grad():
@@ -351,6 +536,8 @@ def job(cfg):
                 r = dict(zip(("u", "u_ci"), spread(m, d, raw, cache, tick, U_DRAWS, A, torch.Generator().manual_seed(1))))
         elif part == "isolate":
             r = dict(isolate=isolate(m, d, raw, cache, tick))
+        elif part == "mitig":
+            r = dict(mitig=mitigate(m, d, raw, cache, tick))
         elif cfg["mode"] == "sweep":
             r = dict(sweep=sweep(m, d, raw, cache, tick, cfg.get("draws", L_DRAWS)))
             if op in cfg["full"]:
@@ -660,10 +847,71 @@ def s15(a):
             say(f"done {i} ({t:.0f}s)")
 
 
+def pool(out, cfgs, workers):
+    say = logger(out)
+    say(f"{len(cfgs)} jobs -> {out}")
+    with ProcessPoolExecutor(workers) as ex:
+        for i, t in ex.map(job, cfgs):
+            say(f"done {i} ({t:.0f}s)")
+
+
+def add_job(cfgs, out, i, **c):
+    """Queue job i unless its result exists (resumable); status file for the monitor."""
+    if not (out / "results" / f"{i}.json").exists():
+        cfgs.append(dict(id=i, dir=str(out), relt=True, mode="full", **c))
+        (out / "status" / f"{i}.json").write_text(json.dumps(dict(id=i, epoch=0, epochs=1, elapsed=0, done=False)))
+
+
+def folder(name):
+    out = Path("runs") / name
+    for s_ in ("status", "results"):
+        (out / s_).mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def spec(c, src):
+    """(fusion, model path, CoupledSPINN kwargs) of a train.py result c in folder src."""
+    kw = {q: c[q] for q in ("grouping", "fusion", "physics", "couple", "h", "depth") if q in c}
+    return c["fusion"], str(src / "models" / f"{c['id']}.pt"), kw
+
+
+def trained(name):
+    src = Path("runs") / name
+    return [(json.loads(f.read_text()), src) for f in sorted((src / "results").glob("*.json"))]
+
+
+def s17(a):
+    """Removing the named sensor (mitigation after isolation, `mitigate`), all batches, 5 seeds, on the final model of each dataset
+    (op final) and on the final model trained with sensor-branch dropout (op kdrop, s17_<ds>_kdrop; also every
+    test of `final` with 200 draws, part full) -> runs/s17_mitig (XJTU) | s17_mitig_tju."""
+    import os
+    os.environ["DS"] = a.ds
+    out, cfgs = folder("s17_mitig" + ("" if a.ds == "xjtu" else f"_{a.ds}")), []
+    kw = dict(grouping="sensor", fusion="log_attention", physics="gray", h=32)
+    if a.ds == "tju":
+        models = [(b, s, ("log_attention", f"runs/s12_tju_final/models/b{b}_sensor_log_attention_gray_a0.001_s{s}_relT_"
+                          f"pen10_h32_d3.pt", dict(kw, depth=3))) for b in (1, 2, 3) for s in range(5)]
+    else:
+        models = [(b, s, ("log_attention", f"runs/s12_xjtu_tdrop/models/b{b}_sensor_log_attention_gray_a0.001_s{s}_g0.3_"
+                          f"relT_pen10_h32_td0.1.pt", dict(kw, depth=2))) for b in range(1, 7) for s in range(5)]
+    for b, s, sp in models:
+        assert Path(sp[1]).exists(), sp[1]
+        add_job(cfgs, out, f"b{b}_s{s}_final_mitig", batch=b, seed=s, part="mitig", models={"final": sp}, ops=["final"],
+                full=["final"])
+    for c, src in trained(f"s17_{a.ds}_kdrop"):
+        for part in ("mitig", "full"):
+            add_job(cfgs, out, f"b{c['batch']}_s{c['seed']}_kdrop_{part}", batch=c["batch"], seed=c["seed"],
+                    part=None if part == "full" else part, models={"kdrop": spec(c, src)}, ops=["kdrop"], full=["kdrop"],
+                    u_draws=200)
+    cfgs.sort(key=lambda c: (c["batch"] != 1, c["part"] is not None))
+    pool(out, cfgs, a.workers)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["swap", "full", "robust", "baselines", "sweep", "tju", "final", "extra", "s12", "s12val", "s13", "s14", "s15"])
+    ap.add_argument("mode", choices=["swap", "full", "robust", "baselines", "sweep", "tju", "final", "extra", "s12", "s12val", "s13", "s14", "s15", "s17"])
     ap.add_argument("--tju", action="store_true", help="final, extra: TJU instead of XJTU")
+    ap.add_argument("--ds", choices=["xjtu", "tju"], default="xjtu", help="s17: dataset")
     ap.add_argument("--part", choices=["ladder", "budget", "sweep", "isolate"], default="ladder", help="extra: which evaluation")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--draws", type=int, default=0, help="sweep / tju: draws per level, final models only -> runs/s9_sweep[_tju]")
@@ -682,8 +930,8 @@ def main():
         return s13(a)
     if a.mode == "s14":
         return s14(a)
-    if a.mode == "s15":
-        return s15(a)
+    if a.mode in ("s15", "s17"):
+        return globals()[a.mode](a)
     out = Path({"robust": "runs/s5_eval", "baselines": "runs/s6_eval", "sweep": "runs/s6_sweep"}.get(a.mode, f"runs/s4_{a.mode}"))
     if a.draws:
         out = Path("runs/s9_sweep")
@@ -745,4 +993,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.set_start_method("spawn", force=True)   # workers re-import ds with DS set (Linux default: fork)
     main()

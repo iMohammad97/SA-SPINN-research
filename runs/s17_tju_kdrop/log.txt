@@ -1,0 +1,16 @@
+15 runs -> runs/s17_tju_kdrop  (monitor: python src/monitor.py runs/s17_tju_kdrop)
+done b1_sensor_log_attention_gray_a0.001_s0_relT_pen10_h32_d3_kd0.1: SOH 1.02%  SOC 1.97%
+done b1_sensor_log_attention_gray_a0.001_s1_relT_pen10_h32_d3_kd0.1: SOH 0.84%  SOC 1.61%
+done b1_sensor_log_attention_gray_a0.001_s2_relT_pen10_h32_d3_kd0.1: SOH 1.18%  SOC 1.74%
+done b1_sensor_log_attention_gray_a0.001_s3_relT_pen10_h32_d3_kd0.1: SOH 0.96%  SOC 1.90%
+done b1_sensor_log_attention_gray_a0.001_s4_relT_pen10_h32_d3_kd0.1: SOH 1.22%  SOC 2.09%
+done b2_sensor_log_attention_gray_a0.001_s0_relT_pen10_h32_d3_kd0.1: SOH 0.98%  SOC 1.05%
+done b2_sensor_log_attention_gray_a0.001_s1_relT_pen10_h32_d3_kd0.1: SOH 0.94%  SOC 0.87%
+done b2_sensor_log_attention_gray_a0.001_s2_relT_pen10_h32_d3_kd0.1: SOH 0.87%  SOC 0.93%
+done b2_sensor_log_attention_gray_a0.001_s3_relT_pen10_h32_d3_kd0.1: SOH 1.03%  SOC 0.90%
+done b2_sensor_log_attention_gray_a0.001_s4_relT_pen10_h32_d3_kd0.1: SOH 0.96%  SOC 0.81%
+done b3_sensor_log_attention_gray_a0.001_s0_relT_pen10_h32_d3_kd0.1: SOH 1.04%  SOC 2.30%
+done b3_sensor_log_attention_gray_a0.001_s1_relT_pen10_h32_d3_kd0.1: SOH 1.15%  SOC 1.30%
+done b3_sensor_log_attention_gray_a0.001_s2_relT_pen10_h32_d3_kd0.1: SOH 1.14%  SOC 1.69%
+done b3_sensor_log_attention_gray_a0.001_s3_relT_pen10_h32_d3_kd0.1: SOH 1.01%  SOC 1.39%
+done b3_sensor_log_attention_gray_a0.001_s4_relT_pen10_h32_d3_kd0.1: SOH 1.18%  SOC 2.41%

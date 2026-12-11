@@ -37,6 +37,17 @@ def tdrop(xs, cols, flat, p):
     return out
 
 
+def kdrop(b, n, p, keep=None):
+    """Sensor-branch dropout: token weights [b, n], each token 0 with probability p, at least one token kept;
+    `keep` = token index never dropped."""
+    w = (torch.rand(b, n) >= p).float()
+    if keep is not None:
+        w[:, keep] = 1.0
+    none = w.sum(1) == 0
+    w[none, torch.randint(n, (int(none.sum()),))] = 1.0
+    return w
+
+
 def mlp(i, h, o, n=3):
     layers, d = [], i
     for _ in range(n - 1):
@@ -59,6 +70,7 @@ class Fusion(nn.Module):
             self.attn = nn.MultiheadAttention(p, 2, batch_first=True)
         self.out = nn.Linear(1, 1)
         self.register_buffer("prec", torch.ones(n, p), persistent=False)   # 1/var of log-tokens under the budget, ivar/ci
+        self.kw = None                                    # mitigation: token weights [B, n] in (0, 1] (fusion.mitigate)
 
     def forward(self, z, var=None):
         if self.kind == "product":                        # SPINN canonical: sum_r prod_j z_jr
@@ -83,8 +95,12 @@ class Fusion(nn.Module):
 
     def _attend(self, z):
         from torch.nn.attention import SDPBackend, sdpa_kernel
-        with sdpa_kernel(SDPBackend.MATH):                # math kernel: supports double backward (C6a)
-            return self.attn(z, z, z, need_weights=False)[0]
+        mask = None
+        if self.kw is not None:                           # down-weighted tokens are down-weighted as keys too
+            h, n = self.attn.num_heads, z.shape[1]
+            mask = torch.log(self.kw.clamp_min(1e-6))[:, None, :].expand(-1, n, -1).repeat_interleave(h, 0)
+        with sdpa_kernel(SDPBackend.MATH):                # math kernel: supports double backward (uncertainty penalty)
+            return self.attn(z, z, z, attn_mask=mask, need_weights=False)[0]
 
     def _log_fuse(self, z, agg, var=None):
         """Log-domain fusion per rank component r: G_r = exp(n * Agg_j log z_jr).
@@ -94,7 +110,9 @@ class Fusion(nn.Module):
         l = torch.log(nn.functional.softplus(z) + 1e-4)   # [B, n, p], positive tokens
         n = l.shape[1]
         w = torch.softmax(self.w, 0)[None, :, None]
-        if agg in ("mean", "attention"):
+        if agg in ("mean", "attention") and self.kw is not None:   # weighted geometric mean, same n scaling
+            g = (self.kw[:, :, None] * l).sum(1) / self.kw.sum(1, keepdim=True)
+        elif agg in ("mean", "attention"):
             g = l.mean(1)
         elif agg == "wmean":                              # fixed-weight DST (global masses)
             g = (w * l).sum(1)
@@ -163,8 +181,16 @@ class CoupledSPINN(nn.Module):
         J = torch.autograd.grad(y.sum(), x, create_graph=True)[0]
         return ((J @ branch.sigma) * J).sum(1).mean()
 
-    def losses(self, d, split, bs_soc, bs_soh, alpha, beta, gamma=0.0, lam_f=0.0, pen=0.0, aug=False, td=0.0):
+    def losses(self, d, split, bs_soc, bs_soh, alpha, beta, gamma=0.0, lam_f=0.0, pen=0.0, aug=False, td=0.0, kd=0.0):
+        """kd: sensor-branch dropout: random tokens weighted 0 in the fusion, the same sensor in both branches."""
+        try:
+            return self._losses(d, split, bs_soc, bs_soh, alpha, beta, gamma, lam_f, pen, aug, td, kd)
+        finally:
+            self.soh.fusion.kw = self.soc.fusion.kw = None
+
+    def _losses(self, d, split, bs_soc, bs_soh, alpha, beta, gamma, lam_f, pen, aug, td, kd):
         D, X, Z = d[split], d["X"], d["Z"]
+        n = len(self.soh.groups)
         # --- SOH pairs
         j = torch.randint(len(D["soh_i"]), (bs_soh,))
         i1 = D["soh_i"][j]
@@ -179,6 +205,8 @@ class CoupledSPINN(nn.Module):
             x1, x2 = tdrop([x1, x2], tc, xf, td)
         if pen:
             x1 = x1.clone().requires_grad_(True)
+        if kd:
+            self.soh.fusion.kw = kdrop(bs_soh, n, kd)             # same tokens for both cycles of a pair
         s1, s2 = self.soh(x1), self.soh(x2)
         y1, y2 = d[split]["soh_y"][i1], d[split]["soh_y"][i1 + 1]
         if "soh_lab" in D:                                # SOH-scarce (RPT): labels on a few cycles only
@@ -201,6 +229,10 @@ class CoupledSPINN(nn.Module):
         if td:
             xh, = tdrop([xh], tc, xf, td)
             z1, z2 = tdrop([z1, z2], [2], zf, td)
+        if kd:
+            w = kdrop(bs_soc, n, kd)
+            self.soh.fusion.kw, self.soc.fusion.kw = w, w.clone()
+            self.soc.fusion.kw[:, 3] = 1.0                        # SOC clock token (t, SOH_hat) is never dropped
         sh = self.soh(xh)
         zin = self.soc_in(z1, sh)
         if pen and not zin.requires_grad:                 # decoupled baselines: input is a leaf
@@ -241,7 +273,8 @@ class CoupledSPINN(nn.Module):
         y, a = D["soh_y"][rows], D["anchor"][rows]
         soh_rmse = ((s - y)[a] ** 2).mean().sqrt().item()          # measured (anchor) cycles only
         r = D["soc_rows"]
-        sh = self.soh(X[d["hi_idx"][r]])
+        u, inv = torch.unique(d["hi_idx"][r], return_inverse=True)   # one HI row serves many SOC rows
+        sh = self.soh(X[u])[inv]
         u = torch.cat([self.soc(self.soc_in(d["Z"][r[i:i + 65536]], sh[i:i + 65536]))
                        for i in range(0, len(r), 65536)])
         soc_rmse = ((u - d["soc_y"][r]) ** 2).mean().sqrt().item()

@@ -55,19 +55,18 @@ def predict(m, d, raw, cache, th):
 
 
 def load_raw(d, cells=None):
-    """Raw cell series (default: test cells) + map hi row -> (start, end-of-charge) for HI-table cycles."""
+    """Raw cell series (default: test cells) + map hi row -> charge slice (features.charge_slice) for HI-table cycles."""
+    from features import charge_slice
     raw, hi = {}, d["hi"]
     for cell in cells or d["cells"]["test"]:
-        z = np.load(ds.CELLS / f"{cell}.npz")
+        z = dict(np.load(ds.CELLS / f"{cell}.npz"))
         t, V, I, T = (torch.from_numpy(z[k]).double() for k in ("t", "V", "I", "T"))
         cyc = z["cycle"]
         starts = np.flatnonzero(np.diff(cyc, prepend=cyc[0] - 1)).tolist() + [len(cyc)]
         seg = {int(cyc[a]): (a, b) for a, b in zip(starts[:-1], starts[1:])}
         rows = {}
         for r in np.flatnonzero(hi.cell.values == cell):
-            a, b = seg[int(hi.cycle.values[r])]
-            pos = np.flatnonzero(z["I"][a:b] > 0)
-            rows[int(r)] = (a, a + int(pos[-1]) + 1)
+            rows[int(r)] = charge_slice(z, *seg[int(hi.cycle.values[r])])
         raw[cell] = (t, V, I, T, cyc, rows)
     return raw
 
@@ -161,7 +160,7 @@ def main():
     ap.add_argument("--relt", action="store_true", help="relative-T SOC models (runs/s5_relt) -> runs/s5_relt_gum")
     a = ap.parse_args()
     if a.hi_draws:
-        hd = Path(f"runs/{ds.STEP}_hidraws" if ds.TJU else "runs/s5_hidraws")   # TJU: run with env DS=tju
+        hd = Path(f"runs/{ds.STEP}_hidraws" if ds.STEP else "runs/s5_hidraws")   # TJU: run with env DS=tju
         hd.mkdir(parents=True, exist_ok=True)
         say = logger(hd)
         with ProcessPoolExecutor(a.workers) as ex:
@@ -189,4 +188,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.set_start_method("spawn", force=True)   # workers re-import ds with DS set (Linux default: fork)
     main()

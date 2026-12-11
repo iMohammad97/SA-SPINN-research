@@ -98,7 +98,7 @@ def fig_sweep():
 
 
 LADDER = [("Mixed inputs (PINN)", "pinn", "pinn_pen10", C["orange"]),
-          ("Separable by statistic\n(as in AutoSPINN)", "autospinn", "autospinn_pen10", C["teal"]),
+          ("Separable by statistic\n(small baseline)", "autospinn", "autospinn_pen10", C["teal"]),
           ("Separable by statistic\n(SA-SPINN physics)", "stat_none", "stat_pen10", C["green"]),
           ("Separable by sensor\n(SA-SPINN)", "nopen", "final", C["blue"])]
 

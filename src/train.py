@@ -105,6 +105,10 @@ GRIDS = {
                          robust=["none", "pen10"], seed=[0, 1, 2, 3, 4]),
     "s13_tju_lambda": dict(FINAL, batch=[1, 2, 3], gamma=[0.0], h=[32], depth=[3], robust=["pen1", "pen3", "pen30"],
                            seed=[0, 1, 2, 3, 4]),
+    # --- removing the named sensor: final models + sensor-branch dropout (kd), so dropping the isolated sensor at inference is seen in training
+    "s17_xjtu_kdrop": dict(FINAL, batch=[1, 2, 3, 4, 5, 6], gamma=[0.3], h=[32], depth=[2], td=[0.1], kd=[0.1],
+                           seed=[0, 1, 2, 3, 4]),
+    "s17_tju_kdrop": dict(FINAL, batch=[1, 2, 3], gamma=[0.0], h=[32], depth=[3], kd=[0.1], seed=[0, 1, 2, 3, 4]),
 }
 PRESETS = {   # s6: same split / HI / labels / sensor-error tests; h=32 -> params close to ours
     "mlp": dict(grouping="all_in_one", fusion="mean", physics="gray", alpha=0.0, beta=0.0, couple="none", h=32),
@@ -116,6 +120,8 @@ PRESETS = {   # s6: same split / HI / labels / sensor-error tests; h=32 -> param
     "pinn_wide": dict(grouping="all_in_one", fusion="mean", physics="learned", alpha=None, couple="none", h=64),
 }
 DONE_IN = {"s10_xjtu_base": "s6_baselines", "s10_tju_base": "s7_baselines"}   # seeds already trained there
+
+
 I_GAIN, I_OFF = 0.02, 0.02   # stress: current sensor +2 % gain, +20 mA offset (beyond spec)
 STEPS, BS_SOC, BS_SOH, BETA, PATIENCE = 200, 1024, 256, 1.0, 15
 
@@ -173,7 +179,8 @@ def run(cfg):
         m.train()
         for _ in range(STEPS):
             loss, parts = m.losses(d, "train", BS_SOC, BS_SOH, cfg["alpha"], cfg.get("beta", BETA),
-                                   cfg.get("gamma", 0.0), cfg.get("lamf", 0.0), pen, rob == "aug", cfg.get("td", 0.0))
+                                   cfg.get("gamma", 0.0), cfg.get("lamf", 0.0), pen, rob == "aug", cfg.get("td", 0.0),
+                                   cfg.get("kd", 0.0))
             opt.zero_grad(); loss.backward(); opt.step()
         sched.step()
         m.eval()
@@ -256,6 +263,8 @@ def main():
                 c["id"] += f"_td{c['td']:g}"
             if c.get("depth", 2) != 2:
                 c["id"] += f"_d{c['depth']}"
+            if c.get("kd"):
+                c["id"] += f"_kd{c['kd']:g}"
             c["dir"] = str(out)
             if grid in DONE_IN and (Path("runs") / DONE_IN[grid] / "results" / f"{c['id']}.json").exists():
                 continue
@@ -272,4 +281,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.set_start_method("spawn", force=True)   # workers re-import ds with DS set (Linux default: fork)
     main()

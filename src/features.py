@@ -33,6 +33,12 @@ def _q(I, t):
     return (0.5 * (I[1:] + I[:-1]) * (t[1:] - t[:-1]).clamp(0, DT_MAX)).sum() / 3600.0
 
 
+def charge_slice(z, a, b):
+    """Rows [s, e) of cycle rows [a, b) that the HIs see: cycle start to last I > 0 (None if no charge)."""
+    pos = np.flatnonzero(z["I"][a:b] > 0)
+    return (a, a + int(pos[-1]) + 1) if len(pos) else None
+
+
 def charge_features(t, V, I, T):
     """t,V,I,T: 1-D tensors of one cycle up to end of charge. Returns tensor[len(NAMES)] or None."""
     chg = I > 0.05
@@ -52,6 +58,51 @@ def charge_features(t, V, I, T):
     return torch.stack(f)
 
 
+def charge_features_batch(t, V, I, T, seg, n):
+    """charge_features for n cycles at once (GPU friendly). t, V, I, T: the slices of all cycles end to end;
+    seg: cycle number 0..n-1 of each element, ascending. Returns F [n, len(NAMES)] and ok [n] (False = None)."""
+    dev, N = V.device, len(V)
+    pos = torch.arange(N, device=dev)
+    cnt = lambda k: torch.bincount(seg[k], minlength=n)
+    ext = lambda k, fill, how: torch.full((n,), fill, device=dev).scatter_reduce_(0, seg[k], pos[k], how)
+    chg = I > 0.05
+    cv = chg & (V >= V_END - CV_TOL)
+    cvs = ext(cv, N, "amin")[seg]
+    vw = chg & (pos < cvs) & (V >= V_END - 0.2)
+    iw = cv & (pos >= cvs) & (I >= 0.1) & (I <= 0.5)
+    ok = (cnt(cv) >= 5) & (cnt(vw) >= 5) & (cnt(iw) >= 5)
+
+    def S(v, s):
+        return torch.zeros(n, dtype=v.dtype, device=dev).index_add_(0, s, v)
+
+    def stats(k, x):
+        x, tt, s = x[k], t[k], seg[k]
+        c = cnt(k).to(x.dtype)
+        m = S(x, s) / c
+        xc = x - m[s]
+        sd = (S(xc ** 2, s) / (c - 1)).sqrt()
+        z = xc / (sd[s] + 1e-9)
+        tc = tt - (S(tt, s) / c)[s]
+        p = x.abs() / S(x.abs(), s)[s]
+        return [m, sd, S(z ** 4, s) / c - 3.0, S(z ** 3, s) / c, S(tc * xc, s) / (S(tc ** 2, s) + 1e-9),
+                -S(p * torch.log(p + 1e-12), s)]
+
+    def q(k):
+        x, tt, s = I[k], t[k], seg[k]
+        same = s[1:] == s[:-1]
+        v = 0.5 * (x[1:] + x[:-1]) * (tt[1:] - tt[:-1]).clamp(0, DT_MAX)
+        return S(v[same], s[:-1][same]) / 3600.0
+
+    span = lambda k: t[ext(k, -1, "amax").clamp(0, N - 1)] - t[ext(k, N, "amin").clamp(0, N - 1)]
+    Tc, sc = T[chg], seg[chg]
+    c = cnt(chg).to(T.dtype)
+    t_sd = (S((Tc - (S(Tc, sc) / c)[sc]) ** 2, sc) / (c - 1)).sqrt()
+    t_max = torch.full((n,), -torch.inf, dtype=T.dtype, device=dev).scatter_reduce_(0, sc, Tc, "amax")
+    t_rise = t_max - T[ext(chg, N, "amin").clamp(0, N - 1)]
+    f = stats(vw, V) + stats(iw, I) + [q(vw), q(iw), t_sd, t_rise, span(vw), span(iw)]
+    return torch.stack(f, 1), ok
+
+
 def cell_features(d: dict):
     """d: loaded npz of one cell. Returns (cycle_ids, features[n, F], soh[n])."""
     t, V, I, T, cyc = (torch.from_numpy(d[k]).double() for k in ("t", "V", "I", "T", "cycle"))
@@ -59,11 +110,11 @@ def cell_features(d: dict):
     starts = torch.nonzero(torch.diff(cyc, prepend=cyc[:1] - 1)).squeeze(1).tolist() + [len(cyc)]
     ids, feats = [], []
     for a, b in zip(starts[:-1], starts[1:]):
-        pos = torch.nonzero(I[a:b] > 0).squeeze(1)
-        if len(pos) == 0:
+        w = charge_slice(d, a, b)
+        if w is None:
             continue
-        e = a + int(pos[-1]) + 1
-        f = charge_features(t[a:e], V[a:e], I[a:e], T[a:e])
+        s, e = w
+        f = charge_features(t[s:e], V[s:e], I[s:e], T[s:e])
         if f is not None:
             ids.append(int(cyc[a]))
             feats.append(f)

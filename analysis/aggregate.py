@@ -140,6 +140,34 @@ for ds, sfx, w in (("xjtu", "", None), ("tju", "_tju", W_TJU)):
                     for v in [seeds(new(["final", "stat_pen10"]), w)] for op in v}
     for op, v in seeds(load(f"s15_budgetb{sfx}"), w).items():                   # budget B from the data-sheet voltage
         N["s11"][ds]["budget"].setdefault(op, {}).update({k: x for k, x in v.items() if k.startswith("u2")})
+def mitig(rows, weights=None):
+    """Removing the named sensor (s17): fault -> variant -> [SOH, SOC] mean over seeds of the (cell-weighted) batch mean, with sd;
+    'fired' = share of test cells where the gate dropped a token."""
+    by = defaultdict(dict)
+    for r in rows:
+        by[r["batch"]][r["seed"]] = r["mitig"]
+    bs = sorted(by)
+    w = np.array([(weights or {}).get(b, 1) for b in bs], float); w /= w.sum()
+    ss = sorted(set.intersection(*(set(by[b]) for b in bs)))
+    out = {}
+    for f, v in by[bs[0]][ss[0]].items():
+        o = {}
+        for k in v:
+            per = np.array([sum(wb * np.array(by[b][s][f][k], float) for wb, b in zip(w, bs)) for s in ss]) * (1 if k == "fired" else 100)
+            o[k] = per.mean(0).round(3).tolist()
+            if k != "fired":
+                o[k + "_sd"] = per.std(0, ddof=1).round(3).tolist()
+        out[f] = o
+    return out
+
+
+N["mitig"], N["kdrop"] = {}, {}
+for ds, sfx, w in (("xjtu", "", None), ("tju", "_tju", W_TJU)):
+    R = load(f"s17_mitig{sfx}")
+    N["mitig"][ds] = {op: mitig([r for r in R if r["op"] == op and "mitig" in r], w) for op in ("final", "kdrop")}
+    full = [r for r in R if r["op"] == "kdrop" and "clean" in r]
+    ref = final_rows(ds)["final"]
+    N["kdrop"][ds] = seeds([dict(r, op="kdrop") for r in full] + [dict(r, op="final") for r in ref], w)
 (ROOT / "results").mkdir(exist_ok=True)
 (ROOT / "results" / "numbers.json").write_text(json.dumps(N, indent=1))
 if __name__ == "__main__":

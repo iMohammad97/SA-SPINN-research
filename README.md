@@ -1,6 +1,6 @@
 # SA-SPINN
 
-Code and results for *Joint estimation of battery state of charge and health robust to sensor errors with a sensor-aligned separable physics-informed neural network*.
+Code and results for *Sensor errors in battery management systems: how far they move learned state estimates, and a sensor-aligned physics-informed network that contains them*.
 
 SA-SPINN estimates state of charge (SOC) and state of health (SOH) with one sub-network per sensor, a log-domain fusion, a two-way Coulomb-counting coupling and a training penalty on the sensor-induced uncertainty. The uncertainty is evaluated by Monte Carlo over declared sensor error budgets.
 
@@ -53,12 +53,18 @@ python src/train.py --grid s12_xjtu_tdrop --alpha 1e-3
 # 4. Sensor-error tests of trained models
 python src/fusion.py s12 [--tju]
 
+# 4b. Removing the named sensor from the estimate
+python src/train.py --grid s17_xjtu_kdrop --alpha 1e-3
+python src/train.py --grid s17_tju_kdrop --alpha 1e-3
+python src/fusion.py s17 --ds xjtu
+python src/fusion.py s17 --ds tju
+
 # 5. Numbers and figures from all runs
 python analysis/aggregate.py
 python analysis/figures.py
 ```
 
-`python src/monitor.py runs/<folder>` shows the progress of a running grid.
+`python src/monitor.py runs/<folder>` shows the progress of a running grid. The sensor-error tests run on a GPU when one is available (`SPINN_DEVICE=cpu` forces the CPU); the random draws are the same on both.
 
 The trained models are included, so step 5 works without retraining, and step 4 needs only the processed data.
 
@@ -74,6 +80,7 @@ Each folder is `runs/s<step>_<what>/`. The final models and the tests behind the
 | `s12_eval[_tju]` | clean accuracy, budget A, stress, failed sensor, slow faults, fault isolation |
 | `s11_ladder[_tju]`, `s11_budget[_tju]`, `s11_sweep[_tju]` | ablation ladder, slow faults, budget sweep |
 | `s13_*` | penalty weight |
+| `s17_mitig[_tju]` | removing the named sensor from the estimate (op `final`); op `kdrop` uses the `s17_*_kdrop` models, trained with sensor-branch dropout, and is not in the reported results |
 | `s15_budgetb[_tju]` | budget B |
 | `s3_gum`, `s5_*`, `s6_*`, `s7_*`, `s9_*` | uncertainty budget, fusion rules, training methods, coupling |
 | `s1_*`, `s2_*`, `s4_*` | earlier design runs |
