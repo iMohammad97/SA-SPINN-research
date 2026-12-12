@@ -1,6 +1,6 @@
 # SA-SPINN
 
-Code and results for *Sensor errors in battery management systems: how far they move learned state estimates, and a sensor-aligned physics-informed network that contains them*.
+Code and results for *Joint estimation of battery state of charge and health robust to sensor errors with a sensor-aligned separable physics-informed neural network*.
 
 SA-SPINN estimates state of charge (SOC) and state of health (SOH) with one sub-network per sensor, a log-domain fusion, a two-way Coulomb-counting coupling and a training penalty on the sensor-induced uncertainty. The uncertainty is evaluated by Monte Carlo over declared sensor error budgets.
 
